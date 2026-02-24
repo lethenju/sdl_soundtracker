@@ -17,13 +17,19 @@
 #pragma once
 
 #include "engine/Engine.h"
+#include "engine/FileDialog.h"
 #include "engine/Input.h"
+#include "engine/ModPlayer.h"
 #include "engine/Renderer.h"
 #include "engine/TrackerAudio.h"
 #include "tracker/InstrumentEditor.h"
 #include "tracker/PatternEditor.h"
 #include "tracker/SongEditor.h"
 #include "tracker/Types.h"
+#include "tracker/mod/ModParser.h"
+
+#include <filesystem>
+#include <vector>
 
 /**
  * @brief Which editor view is currently active.
@@ -62,6 +68,18 @@ private:
     /// @brief Draw the bottom status bar (octave, instrument, position, etc.).
     void drawStatusBar();
 
+    /**
+     * @brief Load and play a MOD file from disk.
+     *
+     * Stops the synthesizer-based audio engine, parses the file, and starts
+     * the MOD player. Subsequent transport keys (F5/RCtrl, F8) control the
+     * MOD player when a MOD is active.
+     *
+     * @param path Filesystem path to the .mod file.
+     * @return True on success; false if the file could not be parsed.
+     */
+    [[nodiscard]] bool loadMod(const std::filesystem::path& path);
+
     /// @brief Create a default song with some example data for testing.
     void createDefaultSong();
 
@@ -70,9 +88,14 @@ private:
     Input        m_input;
     Renderer     m_renderer;
     TrackerAudio m_audio;
+    ModPlayer    m_modPlayer;
 
     // --- Song data (owned by value) ---
     tracker::Song m_song;
+
+    // --- MOD file data (loaded on demand) ---
+    mod::ModFile m_modFile;           ///< Parsed MOD file (owns all sample data)
+    bool         m_modLoaded = false; ///< True when a MOD has been successfully loaded
 
     // --- Editor views ---
     PatternEditor    m_patternEditor;

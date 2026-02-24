@@ -8,7 +8,21 @@
  */
 
 #include "tracker/TrackerApp.h"
+
 #include <cstdio>
+
+// =============================================================================
+// UI constants — shared between drawTopBar() and update()
+// =============================================================================
+
+namespace {
+    // "OPEN MOD" button in the top bar (x, y, w, h in screen pixels).
+    // Sits right of the F7:MOD tab and left of the transport indicator.
+    constexpr int kOpenBtnX = 714;
+    constexpr int kOpenBtnY = 4;
+    constexpr int kOpenBtnW = 74;  // "OPEN MOD" = 8 chars × 8 px + 5 px side padding × 2
+    constexpr int kOpenBtnH = 20;
+} // namespace
 
 // =============================================================================
 // Lifecycle
@@ -24,9 +38,15 @@ bool TrackerApp::init() {
     // --- Initialize the 2D renderer ---
     m_renderer.init(m_engine.renderer());
 
-    // --- Initialize the audio engine ---
+    // --- Initialize the synthesizer audio engine ---
     if (!m_audio.init()) {
         std::fprintf(stderr, "Audio init failed\n");
+        return false;
+    }
+
+    // --- Initialize the MOD player (separate SDL audio device) ---
+    if (!m_modPlayer.init()) {
+        std::fprintf(stderr, "MOD player init failed\n");
         return false;
     }
 
@@ -71,6 +91,7 @@ void TrackerApp::run() {
 }
 
 void TrackerApp::shutdown() {
+    m_modPlayer.shutdown();
     m_audio.shutdown();
     m_engine.shutdown();
 }
@@ -91,33 +112,86 @@ void TrackerApp::update(float /*dt*/) {
         m_currentView = TrackerView::Song;
     }
 
-    // --- Transport: Right Ctrl = play/stop ---
+    // --- Transport: Right Ctrl / F5 = play/stop ---
     if (m_input.isKeyPressed(SDL_SCANCODE_RCTRL) || m_input.isKeyPressed(SDL_SCANCODE_F5)) {
-        if (m_audio.isPlaying()) {
-            m_audio.stop();
+        if (m_modLoaded) {
+            // MOD mode: toggle the MOD player.
+            if (m_modPlayer.isPlaying()) {
+                m_modPlayer.stop();
+            } else {
+                m_modPlayer.setPosition(0, 0);
+                m_modPlayer.play();
+            }
         } else {
-            // Lock audio before setting position to prevent data races.
-            m_audio.lock();
-            m_audio.setSong(&m_song);
-            m_audio.unlock();
-            m_audio.setPosition(m_patternEditor.currentOrderPos(),
-                                 m_patternEditor.cursorRow());
-            m_audio.play();
+            // Synth mode: toggle the synthesizer engine.
+            if (m_audio.isPlaying()) {
+                m_audio.stop();
+            } else {
+                m_audio.lock();
+                m_audio.setSong(&m_song);
+                m_audio.unlock();
+                m_audio.setPosition(m_patternEditor.currentOrderPos(),
+                                     m_patternEditor.cursorRow());
+                m_audio.play();
+            }
         }
     }
 
     // --- Stop playback with F8 ---
     if (m_input.isKeyPressed(SDL_SCANCODE_F8)) {
         m_audio.stop();
+        m_modPlayer.stop();
     }
 
     // --- Play from start with F6 ---
     if (m_input.isKeyPressed(SDL_SCANCODE_F6)) {
-        m_audio.lock();
-        m_audio.setSong(&m_song);
-        m_audio.unlock();
-        m_audio.setPosition(0, 0);
-        m_audio.play();
+        if (m_modLoaded) {
+            m_modPlayer.setPosition(0, 0);
+            m_modPlayer.play();
+        } else {
+            m_audio.lock();
+            m_audio.setSong(&m_song);
+            m_audio.unlock();
+            m_audio.setPosition(0, 0);
+            m_audio.play();
+        }
+    }
+
+    // --- F7: load and play ACESLOW2.MOD (toggle play/stop when already loaded) ---
+    if (m_input.isKeyPressed(SDL_SCANCODE_F7)) {
+        if (m_modLoaded && m_modPlayer.isPlaying()) {
+            m_modPlayer.stop();
+        } else if (m_modLoaded) {
+            m_modPlayer.setPosition(0, 0);
+            m_modPlayer.play();
+        } else {
+            // Look for the MOD file next to the executable or in the project root.
+            // Try the current working directory first, then the executable directory.
+            if (!loadMod("ACESLOW2.MOD")) {
+                std::fprintf(stderr, "Could not load ACESLOW2.MOD\n");
+            }
+        }
+    }
+
+    // --- "OPEN MOD" button click ---
+    // Left-click inside the button rect → open the native file dialog.
+    // showOpenFileDialog() blocks until the user confirms or cancels;
+    // the SDL audio callback keeps running safely on its own thread.
+    if (m_input.isMouseButtonPressed(SDL_BUTTON_LEFT)) {
+        const int mx = m_input.mouseX();
+        const int my = m_input.mouseY();
+        if (mx >= kOpenBtnX && mx < kOpenBtnX + kOpenBtnW &&
+            my >= kOpenBtnY && my < kOpenBtnY + kOpenBtnH) {
+            auto path = showOpenFileDialog(
+                "Open MOD File",
+                {{"MOD files", {"mod", "MOD", "s3m", "S3M"}}});
+            if (path) {
+                if (!loadMod(*path)) {
+                    std::fprintf(stderr, "Failed to load MOD: %s\n",
+                                 path->string().c_str());
+                }
+            }
+        }
     }
 
     // --- Delegate to the active editor view ---
@@ -183,9 +257,13 @@ void TrackerApp::drawTopBar() {
     m_renderer.drawRect(Rect(0, 0, static_cast<float>(kScreenW), 28.0f),
                          Color::trkHeader());
 
-    // Song title
+    // Title: show MOD title when a MOD is loaded, otherwise the synth song title.
     char titleBuf[64];
-    std::snprintf(titleBuf, sizeof(titleBuf), "Song: %s", m_song.title);
+    if (m_modLoaded) {
+        std::snprintf(titleBuf, sizeof(titleBuf), "MOD: %s", m_modFile.title);
+    } else {
+        std::snprintf(titleBuf, sizeof(titleBuf), "Song: %s", m_song.title);
+    }
     m_renderer.drawText(8, 6, titleBuf, Color::trkTextBright());
 
     // View tabs — highlight the active one.
@@ -195,15 +273,33 @@ void TrackerApp::drawTopBar() {
         m_currentView == TrackerView::Instrument ? Color::trkAccent() : Color::trkTextDim(),
         m_currentView == TrackerView::Song       ? Color::trkAccent() : Color::trkTextDim(),
     };
+    // F7 tab: highlight when a MOD is loaded.
+    m_renderer.drawText(650, 6, "F7:MOD",
+        m_modLoaded ? Color::trkAccent() : Color::trkTextDim());
+
+    // "OPEN MOD" button — filled rectangle with a hover highlight.
+    const int mx = m_input.mouseX();
+    const int my = m_input.mouseY();
+    const bool btnHover = (mx >= kOpenBtnX && mx < kOpenBtnX + kOpenBtnW &&
+                           my >= kOpenBtnY && my < kOpenBtnY + kOpenBtnH);
+    const Color btnBg = btnHover ? Color::trkAccent() : Color{55, 55, 105};
+    m_renderer.drawRect(
+        Rect(static_cast<float>(kOpenBtnX), static_cast<float>(kOpenBtnY),
+             static_cast<float>(kOpenBtnW), static_cast<float>(kOpenBtnH)),
+        btnBg);
+    m_renderer.drawText(kOpenBtnX + 5, kOpenBtnY + 6, "OPEN MOD",
+        Color::trkTextBright());
+
     int tabX = 350;
     for (int i = 0; i < 3; ++i) {
         m_renderer.drawText(tabX, 6, tabs[i], tabColors[i]);
         tabX += 100;
     }
 
-    // Transport status
-    const char* transportStr = m_audio.isPlaying() ? "PLAYING" : "STOPPED";
-    Color transportColor = m_audio.isPlaying() ? Color::green() : Color::trkTextDim();
+    // Transport status — reflects whichever engine is active.
+    const bool playing = m_modLoaded ? m_modPlayer.isPlaying() : m_audio.isPlaying();
+    const char* transportStr = playing ? "PLAYING" : "STOPPED";
+    Color transportColor = playing ? Color::green() : Color::trkTextDim();
     m_renderer.drawText(kScreenW - 80, 6, transportStr, transportColor);
 }
 
@@ -217,21 +313,69 @@ void TrackerApp::drawStatusBar() {
 
     // Status info
     char buf[128];
-    std::snprintf(buf, sizeof(buf),
-                   "Oct:%d  Inst:%02X  Pos:%02X/%02X  Row:%02X  Spd:%02d  BPM:%03d",
-                   m_patternEditor.currentOctave(),
-                   m_patternEditor.currentInstrument(),
-                   m_audio.isPlaying() ? m_audio.currentOrderPos() : m_patternEditor.currentOrderPos(),
-                   m_song.orderLength,
-                   m_audio.isPlaying() ? m_audio.currentRow() : m_patternEditor.cursorRow(),
-                   m_song.speed,
-                   m_song.bpm);
+    if (m_modLoaded) {
+        std::snprintf(buf, sizeof(buf),
+                       "MOD  Pos:%02X/%02X  Row:%02X  Ch:%d  [F7:play/stop  F8:stop]",
+                       m_modPlayer.currentOrderPos(),
+                       m_modFile.songLength,
+                       m_modPlayer.currentRow(),
+                       m_modFile.channelCount);
+    } else {
+        std::snprintf(buf, sizeof(buf),
+                       "Oct:%d  Inst:%02X  Pos:%02X/%02X  Row:%02X  Spd:%02d  BPM:%03d",
+                       m_patternEditor.currentOctave(),
+                       m_patternEditor.currentInstrument(),
+                       m_audio.isPlaying() ? m_audio.currentOrderPos()
+                                           : m_patternEditor.currentOrderPos(),
+                       m_song.orderLength,
+                       m_audio.isPlaying() ? m_audio.currentRow()
+                                           : m_patternEditor.cursorRow(),
+                       m_song.speed,
+                       m_song.bpm);
+    }
     m_renderer.drawText(8, y, buf, Color::trkText());
 
     // Edit mode indicator
     if (m_patternEditor.isEditMode()) {
         m_renderer.drawText(kScreenW - 48, y, "EDIT", Color::red());
     }
+}
+
+// =============================================================================
+// MOD loading
+// =============================================================================
+
+bool TrackerApp::loadMod(const std::filesystem::path& path) {
+    auto result = mod::ModParser::parseFile(path);
+    if (!result) {
+        std::fprintf(stderr, "MOD parse error: %s\n", result.error().c_str());
+        return false;
+    }
+
+    // Stop both engines before swapping data.
+    m_audio.stop();
+    m_modPlayer.stop();
+
+    m_modFile  = std::move(result).take();
+    m_modLoaded = true;
+
+    m_modPlayer.lock();
+    m_modPlayer.load(&m_modFile);
+    m_modPlayer.unlock();
+
+    std::fprintf(stdout, "Loaded MOD: \"%s\"  patterns:%d  samples:%d  channels:%d\n",
+                 m_modFile.title,
+                 m_modFile.patternCount(),
+                 [&] {
+                     int n = 0;
+                     for (int i = 1; i <= mod::kMaxSamples; ++i)
+                         if (m_modFile.samples[i].hasData()) ++n;
+                     return n;
+                 }(),
+                 m_modFile.channelCount);
+
+    m_modPlayer.play();
+    return true;
 }
 
 // =============================================================================
